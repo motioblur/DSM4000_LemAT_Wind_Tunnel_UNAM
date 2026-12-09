@@ -1,9 +1,7 @@
 import sys
 import socket
 import struct
-from PyQt6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, 
-                             QHBoxLayout, QPushButton, QLineEdit, QPlainTextEdit, 
-                             QLabel, QGroupBox, QSplitter)
+import PyQt6.QtWidgets
 from PyQt6.QtCore import QThread, pyqtSignal, Qt
 
 # ==========================================
@@ -72,6 +70,7 @@ def parse_dsm4000_stream(buffer):
 # ==========================================
 class CommandThread(QThread):
     response_received = pyqtSignal(str)
+    connection_state_changed = pyqtSignal(bool, str)
 
     def __init__(self):
         super().__init__()
@@ -79,44 +78,79 @@ class CommandThread(QThread):
         self.running = False
 
     def connect_to_dsm(self, ip, port):
+        if self.running or self.isRunning():
+            self.response_received.emit("Telnet is already connected.")
+            return
+
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.settimeout(2.0)
         try:
-            self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            self.sock.settimeout(2.0)
-            self.sock.connect((ip, int(port)))
+            sock.connect((ip, int(port)))
+            self.sock = sock
             self.running = True
             self.start()
             self.response_received.emit(f"Connected to DSM Telnet at {ip}:{port}")
+            self.connection_state_changed.emit(True, f"Connected to {ip}:{port}")
         except Exception as e:
+            sock.close()
             self.response_received.emit(f"Telnet Connection failed: {e}")
+            self.connection_state_changed.emit(False, "Disconnected")
 
     def send_command(self, cmd_str):
-        if self.sock and self.running:
-            if not cmd_str.endswith('\r\n'):
-                cmd_str += '\r\n'
-            self.sock.sendall(cmd_str.encode('ascii'))
-            self.response_received.emit(f"> {cmd_str.strip()}")
+        sock = self.sock
+        if sock and self.running:
+            if not cmd_str.endswith("\r\n"):
+                cmd_str += "\r\n"
+            try:
+                sock.sendall(cmd_str.encode("ascii"))
+                self.response_received.emit(f"> {cmd_str.strip()}")
+            except OSError as e:
+                self.response_received.emit(f"Telnet send error: {e}")
         else:
             self.response_received.emit("Error: Telnet not connected.")
 
     def run(self):
-        while self.running:
+        sock = self.sock
+        try:
+            while self.running and sock:
+                try:
+                    data = sock.recv(1024)
+                    if not data:
+                        break
+                    self.response_received.emit(data.decode("ascii", errors="replace").strip())
+                except socket.timeout:
+                    continue
+                except OSError as e:
+                    if self.running:
+                        self.response_received.emit(f"Telnet Socket error: {e}")
+                    break
+        finally:
+            self.running = False
+            if sock:
+                sock.close()
+            if self.sock is sock:
+                self.sock = None
+            self.connection_state_changed.emit(False, "Disconnected")
+
+    def disconnect_from_dsm(self):
+        self.running = False
+        sock = self.sock
+        if sock:
             try:
-                data = self.sock.recv(1024)
-                if data:
-                    self.response_received.emit(data.decode('ascii').strip())
-                else:
-                    self.running = False
-            except socket.timeout:
-                continue 
-            except Exception as e:
-                self.response_received.emit(f"Telnet Socket error: {e}")
-                self.running = False
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            sock.close()
+
+        if self.isRunning():
+            self.wait()
+        else:
+            self.sock = None
+            self.connection_state_changed.emit(False, "Disconnected")
+        self.response_received.emit("Telnet disconnected.")
 
     def stop(self):
-        self.running = False
-        if self.sock:
-            self.sock.close()
-        self.wait()
+        self.disconnect_from_dsm()
 
 class DAQThread(QThread):
     data_parsed = pyqtSignal(str)
@@ -203,7 +237,7 @@ class DAQThread(QThread):
 # ==========================================
 # MAIN GUI
 # ==========================================
-class DSMControlInterface(QMainWindow):
+class DSMControlInterface(PyQt6.QtWidgets.QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("DSM 4000 Command & Data Interface")
@@ -212,61 +246,69 @@ class DSMControlInterface(QMainWindow):
         # Initialize Threads
         self.cmd_thread = CommandThread()
         self.cmd_thread.response_received.connect(self.log_to_telnet_console)
-        
+        self.cmd_thread.connection_state_changed.connect(self.update_telnet_state)
+
         self.daq_thread = DAQThread()
         self.daq_thread.status_update.connect(self.log_to_data_console)
         self.daq_thread.data_parsed.connect(self.log_to_data_console)
 
         # Main Layout
-        central_widget = QWidget()
+        central_widget = PyQt6.QtWidgets.QWidget()
         self.setCentralWidget(central_widget)
-        main_layout = QHBoxLayout(central_widget)
+        main_layout = PyQt6.QtWidgets.QHBoxLayout(central_widget)
 
         # --- Left Side: Controls ---
-        control_layout = QVBoxLayout()
+        control_layout = PyQt6.QtWidgets.QVBoxLayout()
         
         # 1. Telnet Connection Group
-        telnet_group = QGroupBox("1. DSM Telnet Connection")
-        telnet_layout = QVBoxLayout()
-        self.dsm_ip_input = QLineEdit("192.168.1.100")
-        self.dsm_port_input = QLineEdit("23")
-        self.connect_telnet_btn = QPushButton("Connect Telnet")
+        telnet_group = PyQt6.QtWidgets.QGroupBox("1. DSM Telnet Connection")
+        telnet_layout = PyQt6.QtWidgets.QVBoxLayout()
+        self.dsm_ip_input = PyQt6.QtWidgets.QLineEdit("192.168.1.4")
+        self.dsm_port_input = PyQt6.QtWidgets.QLineEdit("23")
+        self.connect_telnet_btn = PyQt6.QtWidgets.QPushButton("Connect Telnet")
         self.connect_telnet_btn.clicked.connect(self.connect_telnet)
-        
-        telnet_layout.addWidget(QLabel("DSM IP Address:"))
+        self.disconnect_telnet_btn = PyQt6.QtWidgets.QPushButton("Close Telnet Connection")
+        self.disconnect_telnet_btn.setEnabled(False)
+        self.disconnect_telnet_btn.clicked.connect(self.cmd_thread.disconnect_from_dsm)
+        self.telnet_state_label = PyQt6.QtWidgets.QLabel("Disconnected")
+        self.telnet_state_label.setStyleSheet("color: red;")
+
+        telnet_layout.addWidget(PyQt6.QtWidgets.QLabel("DSM IP Address:"))
         telnet_layout.addWidget(self.dsm_ip_input)
-        telnet_layout.addWidget(QLabel("DSM Telnet Port:"))
+        telnet_layout.addWidget(PyQt6.QtWidgets.QLabel("DSM Telnet Port:"))
         telnet_layout.addWidget(self.dsm_port_input)
         telnet_layout.addWidget(self.connect_telnet_btn)
+        telnet_layout.addWidget(self.disconnect_telnet_btn)
+        telnet_layout.addWidget(self.telnet_state_label)
         telnet_group.setLayout(telnet_layout)
         control_layout.addWidget(telnet_group)
 
         # 2. Data Listener Group
-        data_listen_group = QGroupBox("2. Local Data Listener")
-        data_listen_layout = QVBoxLayout()
+        data_listen_group = PyQt6.QtWidgets.QGroupBox("2. Local Data Listener")
+        data_listen_layout = PyQt6.QtWidgets.QVBoxLayout()
         # 0.0.0.0 listens on all interfaces (good for Linux/Windows cross-platform)
-        self.local_ip_input = QLineEdit("0.0.0.0") 
-        self.local_port_input = QLineEdit("7000")
-        self.start_listen_btn = QPushButton("Start Listening for Data")
+        self.local_ip_input = PyQt6.QtWidgets.QLineEdit("0.0.0.0") 
+        self.local_port_input = PyQt6.QtWidgets.QLineEdit("7000")
+        self.start_listen_btn = PyQt6.QtWidgets.QPushButton("Start Listening for Data")
         self.start_listen_btn.clicked.connect(self.start_daq_listener)
         
-        data_listen_layout.addWidget(QLabel("Local Bind IP (0.0.0.0 for all):"))
+        data_listen_layout.addWidget(PyQt6.QtWidgets.QLabel("Local Bind IP (0.0.0.0 for all):"))
         data_listen_layout.addWidget(self.local_ip_input)
-        data_listen_layout.addWidget(QLabel("Local Data Port:"))
+        data_listen_layout.addWidget(PyQt6.QtWidgets.QLabel("Local Data Port:"))
         data_listen_layout.addWidget(self.local_port_input)
         data_listen_layout.addWidget(self.start_listen_btn)
         data_listen_group.setLayout(data_listen_layout)
         control_layout.addWidget(data_listen_group)
 
         # 3. Configuration Commands
-        config_group = QGroupBox("3. DSM Configuration")
-        config_layout = QVBoxLayout()
+        config_group = PyQt6.QtWidgets.QGroupBox("3. DSM Configuration")
+        config_layout = PyQt6.QtWidgets.QVBoxLayout()
         
-        self.binaddr_btn = QPushButton("Send SET BINADDR (Using Local IPs)")
+        self.binaddr_btn = PyQt6.QtWidgets.QPushButton("Send SET BINADDR (Using Local IPs)")
         self.binaddr_btn.clicked.connect(self.send_binaddr)
-        self.bin1_btn = QPushButton("Set Format: BIN 1 (Standard)")
+        self.bin1_btn = PyQt6.QtWidgets.QPushButton("Set Format: BIN 1 (Standard)")
         self.bin1_btn.clicked.connect(lambda: self.cmd_thread.send_command("SET BIN 1"))
-        self.bin3_btn = QPushButton("Set Format: BIN 3 (PTP Time)")
+        self.bin3_btn = PyQt6.QtWidgets.QPushButton("Set Format: BIN 3 (PTP Time)")
         self.bin3_btn.clicked.connect(lambda: self.cmd_thread.send_command("SET BIN 3"))
         
         config_layout.addWidget(self.binaddr_btn)
@@ -276,14 +318,20 @@ class DSMControlInterface(QMainWindow):
         control_layout.addWidget(config_group)
 
         # 4. Action Commands
-        action_group = QGroupBox("4. Scanning Actions")
-        action_layout = QHBoxLayout()
-        self.scan_btn = QPushButton("START SCAN")
+        action_group = PyQt6.QtWidgets.QGroupBox("4. Scanning Actions")
+        action_layout = PyQt6.QtWidgets.QHBoxLayout()
+        self.scan_btn = PyQt6.QtWidgets.QPushButton("START SCAN")
         self.scan_btn.clicked.connect(lambda: self.cmd_thread.send_command("SCAN"))
-        self.stop_btn = QPushButton("STOP SCAN")
+        self.stop_btn = PyQt6.QtWidgets.QPushButton("STOP SCAN")
         self.stop_btn.clicked.connect(lambda: self.cmd_thread.send_command("STOP"))
+        self.purge_btn = PyQt6.QtWidgets.QPushButton("PURGE")
+        self.purge_btn.clicked.connect(lambda: self.cmd_thread.send_command("PURGE"))
+        self.list_sys_btn = PyQt6.QtWidgets.QPushButton("LIST SYS")
+        self.list_sys_btn.clicked.connect(lambda: self.cmd_thread.send_command("LIST SYS"))
         action_layout.addWidget(self.scan_btn)
         action_layout.addWidget(self.stop_btn)
+        action_layout.addWidget(self.purge_btn)
+        action_layout.addWidget(self.list_sys_btn)
         action_group.setLayout(action_layout)
         control_layout.addWidget(action_group)
         
@@ -292,20 +340,20 @@ class DSMControlInterface(QMainWindow):
 
         # --- Right Side: Consoles ---
         # Using a QSplitter so you can drag to resize the consoles
-        splitter = QSplitter(Qt.Orientation.Vertical)
+        splitter = PyQt6.QtWidgets.QSplitter(Qt.Orientation.Vertical)
         
         # Telnet Console
-        telnet_console_widget = QWidget()
-        telnet_console_layout = QVBoxLayout(telnet_console_widget)
+        telnet_console_widget = PyQt6.QtWidgets.QWidget()
+        telnet_console_layout = PyQt6.QtWidgets.QVBoxLayout(telnet_console_widget)
         telnet_console_layout.setContentsMargins(0,0,0,0)
-        telnet_console_layout.addWidget(QLabel("Telnet Command & Response Console:"))
+        telnet_console_layout.addWidget(PyQt6.QtWidgets.QLabel("Telnet Command & Response Console:"))
         
-        self.telnet_output = QPlainTextEdit()
+        self.telnet_output = PyQt6.QtWidgets.QPlainTextEdit()
         self.telnet_output.setReadOnly(True)
         self.telnet_output.setStyleSheet("background-color: #1e1e1e; color: #00ff00; font-family: monospace;")
         telnet_console_layout.addWidget(self.telnet_output)
         
-        self.raw_input = QLineEdit()
+        self.raw_input = PyQt6.QtWidgets.QLineEdit()
         self.raw_input.setPlaceholderText("Enter raw ASCII command here and press Enter...")
         self.raw_input.returnPressed.connect(self.send_raw_command)
         telnet_console_layout.addWidget(self.raw_input)
@@ -313,17 +361,17 @@ class DSMControlInterface(QMainWindow):
         splitter.addWidget(telnet_console_widget)
 
         # Data Console
-        data_console_widget = QWidget()
-        data_console_layout = QVBoxLayout(data_console_widget)
+        data_console_widget = PyQt6.QtWidgets.QWidget()
+        data_console_layout = PyQt6.QtWidgets.QVBoxLayout(data_console_widget)
         data_console_layout.setContentsMargins(0,0,0,0)
-        data_console_layout.addWidget(QLabel("Binary Data Output (ASCII Visualizer):"))
+        data_console_layout.addWidget(PyQt6.QtWidgets.QLabel("Binary Data Output (ASCII Visualizer):"))
         
-        self.data_output = QPlainTextEdit()
+        self.data_output = PyQt6.QtWidgets.QPlainTextEdit()
         self.data_output.setReadOnly(True)
         self.data_output.setStyleSheet("background-color: #1e1e1e; color: #00bfff; font-family: monospace;")
         data_console_layout.addWidget(self.data_output)
         
-        self.clear_data_btn = QPushButton("Clear Data Console")
+        self.clear_data_btn = PyQt6.QtWidgets.QPushButton("Clear Data Console")
         self.clear_data_btn.clicked.connect(self.data_output.clear)
         data_console_layout.addWidget(self.clear_data_btn)
 
@@ -356,7 +404,7 @@ class DSMControlInterface(QMainWindow):
             self.log_to_telnet_console(f"Auto-resolved local IP to {target_ip} for BINADDR.")
             
         target_port = self.local_port_input.text()
-        self.cmd_thread.send_command(f"SET BINADDR {target_ip} {target_port}")
+        self.cmd_thread.send_command(f"SET BINADDR {target_port} {target_ip}")
 
     def send_raw_command(self):
         cmd = self.raw_input.text()
@@ -377,13 +425,21 @@ class DSMControlInterface(QMainWindow):
             cursor.removeSelectedText()
             cursor.deleteChar()
 
+    def update_telnet_state(self, connected, message):
+        self.telnet_state_label.setText(message)
+        self.telnet_state_label.setStyleSheet(
+            "color: green;" if connected else "color: red;"
+        )
+        self.connect_telnet_btn.setEnabled(not connected)
+        self.disconnect_telnet_btn.setEnabled(connected)
+
     def closeEvent(self, event):
         self.cmd_thread.stop()
         self.daq_thread.stop()
         super().closeEvent(event)
 
 if __name__ == "__main__":
-    app = QApplication(sys.argv)
+    app = PyQt6.QtWidgets.QApplication(sys.argv)
     window = DSMControlInterface()
     window.show()
     sys.exit(app.exec())
