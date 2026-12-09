@@ -169,45 +169,31 @@ class DAQThread(QThread):
         self.start()
 
     def run(self):
-        # Set up a TCP Server to listen for incoming DSM connections
-        server_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        # BINADDR sends binary data as UDP datagrams when its port is nonzero.
+        server_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         server_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         
         try:
             server_sock.bind((self.listen_ip, self.listen_port))
-            server_sock.listen(1)
             server_sock.settimeout(2.0)
-            self.status_update.emit(f"DAQ Listening on {self.listen_ip}:{self.listen_port}...")
-        except Exception as e:
-            self.status_update.emit(f"DAQ Bind Error: {e}")
-            return
-
-        conn = None
-        while self.running and conn is None:
-            try:
-                conn, addr = server_sock.accept()
-                self.status_update.emit(f"DAQ Connected by DSM at {addr}")
-                conn.settimeout(2.0)
-            except socket.timeout:
-                continue
-
-        if not self.running:
+            self.status_update.emit(
+                f"DAQ Listening for UDP data on {self.listen_ip}:{self.listen_port}..."
+            )
+        except OSError as e:
             server_sock.close()
+            self.status_update.emit(f"DAQ UDP Bind Error: {e}")
             return
 
-        buffer = bytearray()
         while self.running:
             try:
-                chunk = conn.recv(4096)
-                if not chunk:
-                    self.status_update.emit("DAQ Connection closed by DSM.")
-                    break
-                buffer.extend(chunk)
+                datagram, _ = server_sock.recvfrom(65535)
+                buffer = bytearray(datagram)
                 
-                # Parse as much data as possible from the buffer
-                while True:
+                # Parse all complete frames contained in this datagram.
+                while buffer:
+                    previous_size = len(buffer)
                     parsed_data, remaining = parse_dsm4000_stream(buffer)
-                    buffer = bytearray(remaining) # Keep remaining bytes for next loop
+                    buffer = bytearray(remaining)
                     
                     if parsed_data:
                         # Convert dictionary to string for ASCII visualization
@@ -216,22 +202,59 @@ class DAQThread(QThread):
                             self.data_parsed.emit(msg)
                         else:
                             self.data_parsed.emit(str(parsed_data))
-                    else:
-                        break # Not enough data for a full packet, wait for next chunk
+                    elif len(buffer) == previous_size:
+                        break # Incomplete frame; discard the rest of this datagram
                         
             except socket.timeout:
                 continue
-            except Exception as e:
-                self.status_update.emit(f"DAQ Stream error: {e}")
+            except OSError as e:
+                if self.running:
+                    self.status_update.emit(f"DAQ UDP receive error: {e}")
                 break
 
-        if conn:
-            conn.close()
         server_sock.close()
 
     def stop(self):
         self.running = False
         self.wait()
+
+
+class CommandHistoryLineEdit(PyQt6.QtWidgets.QLineEdit):
+    def __init__(self):
+        super().__init__()
+        self.command_history = []
+        self.history_position = None
+        self.current_input = ""
+
+    def add_to_history(self, command):
+        self.command_history.append(command)
+        self.history_position = None
+        self.current_input = ""
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key.Key_Up:
+            if self.command_history:
+                if self.history_position is None:
+                    self.current_input = self.text()
+                    self.history_position = len(self.command_history)
+                if self.history_position > 0:
+                    self.history_position -= 1
+                    self.setText(self.command_history[self.history_position])
+            event.accept()
+            return
+
+        if event.key() == Qt.Key.Key_Down:
+            if self.history_position is not None:
+                self.history_position += 1
+                if self.history_position == len(self.command_history):
+                    self.history_position = None
+                    self.setText(self.current_input)
+                else:
+                    self.setText(self.command_history[self.history_position])
+            event.accept()
+            return
+
+        super().keyPressEvent(event)
 
 
 # ==========================================
@@ -288,13 +311,15 @@ class DSMControlInterface(PyQt6.QtWidgets.QMainWindow):
         data_listen_layout = PyQt6.QtWidgets.QVBoxLayout()
         # 0.0.0.0 listens on all interfaces (good for Linux/Windows cross-platform)
         self.local_ip_input = PyQt6.QtWidgets.QLineEdit("0.0.0.0") 
-        self.local_port_input = PyQt6.QtWidgets.QLineEdit("7000")
+        self.local_port_input = PyQt6.QtWidgets.QSpinBox()
+        self.local_port_input.setRange(0, 5000)
+        self.local_port_input.setValue(3000)
         self.start_listen_btn = PyQt6.QtWidgets.QPushButton("Start Listening for Data")
         self.start_listen_btn.clicked.connect(self.start_daq_listener)
         
         data_listen_layout.addWidget(PyQt6.QtWidgets.QLabel("Local Bind IP (0.0.0.0 for all):"))
         data_listen_layout.addWidget(self.local_ip_input)
-        data_listen_layout.addWidget(PyQt6.QtWidgets.QLabel("Local Data Port:"))
+        data_listen_layout.addWidget(PyQt6.QtWidgets.QLabel("Local UDP Data Port:"))
         data_listen_layout.addWidget(self.local_port_input)
         data_listen_layout.addWidget(self.start_listen_btn)
         data_listen_group.setLayout(data_listen_layout)
@@ -353,7 +378,7 @@ class DSMControlInterface(PyQt6.QtWidgets.QMainWindow):
         self.telnet_output.setStyleSheet("background-color: #1e1e1e; color: #00ff00; font-family: monospace;")
         telnet_console_layout.addWidget(self.telnet_output)
         
-        self.raw_input = PyQt6.QtWidgets.QLineEdit()
+        self.raw_input = CommandHistoryLineEdit()
         self.raw_input.setPlaceholderText("Enter raw ASCII command here and press Enter...")
         self.raw_input.returnPressed.connect(self.send_raw_command)
         telnet_console_layout.addWidget(self.raw_input)
@@ -386,14 +411,19 @@ class DSMControlInterface(PyQt6.QtWidgets.QMainWindow):
 
     def start_daq_listener(self):
         ip = self.local_ip_input.text()
-        port = self.local_port_input.text()
-        if not self.daq_thread.isRunning():
-            self.daq_thread.start_listening(ip, port)
-            self.start_listen_btn.setText("Stop Listening")
-        else:
+        port = self.local_port_input.value()
+        if self.daq_thread.isRunning():
             self.daq_thread.stop()
             self.start_listen_btn.setText("Start Listening for Data")
             self.log_to_data_console("Stopped listening for data.")
+        elif port == 0:
+            self.log_to_data_console(
+                "BINADDR port 0 uses the DSM's standard TCP output; "
+                "this listener handles UDP ports 1-5000."
+            )
+        else:
+            self.daq_thread.start_listening(ip, port)
+            self.start_listen_btn.setText("Stop Listening")
 
     def send_binaddr(self):
         # We assume the PC's actual network IP is needed here instead of 0.0.0.0
@@ -403,12 +433,13 @@ class DSMControlInterface(PyQt6.QtWidgets.QMainWindow):
             target_ip = socket.gethostbyname(socket.gethostname())
             self.log_to_telnet_console(f"Auto-resolved local IP to {target_ip} for BINADDR.")
             
-        target_port = self.local_port_input.text()
+        target_port = self.local_port_input.value()
         self.cmd_thread.send_command(f"SET BINADDR {target_port} {target_ip}")
 
     def send_raw_command(self):
         cmd = self.raw_input.text()
         if cmd:
+            self.raw_input.add_to_history(cmd)
             self.cmd_thread.send_command(cmd)
             self.raw_input.clear()
 
